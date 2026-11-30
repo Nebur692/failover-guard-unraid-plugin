@@ -132,6 +132,15 @@ rm -f /etc/cron.d/&name;
 
 [ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
 
+# Since 2026.11.30 the state that changes all the time (health every check,
+# target_health, last_attempt, watcher.pid) lives in /tmp/&name; (RAM), not on
+# the USB flash. A watcher started by an older version recorded its PID on the
+# flash, where the new supervisor no longer looks: stop it here, or a second
+# watcher would start next to it. Then drop the moved files from the flash.
+OLDPID=$(cat &cfgdir;/state/watcher.pid 2>/dev/null)
+[ -n "$OLDPID" ] &amp;&amp; kill "$OLDPID" 2>/dev/null
+rm -f &cfgdir;/state/watcher.pid &cfgdir;/state/health &cfgdir;/state/target_health &cfgdir;/state/last_attempt
+
 &plugdir;/scripts/supervise >/dev/null 2>&amp;1 || true
 
 echo ""
@@ -146,8 +155,9 @@ echo ""
 
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
-PID=$(cat &cfgdir;/state/watcher.pid 2>/dev/null)
+PID=$(cat /tmp/&name;/watcher.pid 2>/dev/null || cat &cfgdir;/state/watcher.pid 2>/dev/null)
 [ -n "$PID" ] &amp;&amp; kill "$PID" 2>/dev/null
+rm -rf /tmp/&name;
 rm -f &cfgdir;/&name;.cron
 rm -f /etc/cron.d/&name;            # por si viene de una version anterior
 [ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron

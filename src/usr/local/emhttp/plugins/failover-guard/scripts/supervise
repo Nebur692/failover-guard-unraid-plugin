@@ -4,16 +4,17 @@
 
 PLUGIN="failover-guard"
 BASE="/usr/local/emhttp/plugins/$PLUGIN"
-STATE="/boot/config/plugins/$PLUGIN/state"
+STATE="/boot/config/plugins/$PLUGIN/state"   # only what must survive a reboot: npm_host.conf, switched, last_replicate
+RUN="/tmp/$PLUGIN"                          # what changes all the time lives in RAM: the USB flash must not take a write every 10 s
 CONFIG="/boot/config/plugins/$PLUGIN/config"
 LOG="/var/log/$PLUGIN.log"
 
 ENABLED="no"
 [ -f "$CONFIG" ] && . "$CONFIG"
 
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUN"
 
-pid=$(cat "$STATE/watcher.pid" 2>/dev/null)
+pid=$(cat "$RUN/watcher.pid" 2>/dev/null)
 
 if [ "$ENABLED" != "yes" ]; then
     # Disabled on purpose: stop the watcher if it is still around.
@@ -21,7 +22,7 @@ if [ "$ENABLED" != "yes" ]; then
         kill "$pid" 2>/dev/null
         echo "$(date '+%Y-%m-%d %H:%M:%S') Watcher stopped (plugin disabled)" >> "$LOG"
     fi
-    rm -f "$STATE/watcher.pid"
+    rm -f "$RUN/watcher.pid"
     exit 0
 fi
 

@@ -17,10 +17,11 @@ set -o pipefail
 
 PLUGIN="failover-guard"
 CONFIG="/boot/config/plugins/$PLUGIN/config"
-STATE="/boot/config/plugins/$PLUGIN/state"
+STATE="/boot/config/plugins/$PLUGIN/state"   # only what must survive a reboot: npm_host.conf, switched, last_replicate
+RUN="/tmp/$PLUGIN"                          # what changes all the time lives in RAM: the USB flash must not take a write every 10 s
 LOG="/var/log/$PLUGIN.log"
 
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUN"
 
 # ---- Defaults, overridden by the config file ----------------------------
 
@@ -375,11 +376,11 @@ maybe_replicate() {
     # without this backoff "still due" would mean retrying on every single pass of
     # the watcher, which is every few seconds, hammering the origin for as long as
     # the site stays busy.
-    if [ -f "$STATE/last_attempt" ]; then
-        att=$(cat "$STATE/last_attempt")
+    if [ -f "$RUN/last_attempt" ]; then
+        att=$(cat "$RUN/last_attempt")
         [ $((now - att)) -lt "$RETRY_INTERVAL" ] && return 0
     fi
-    echo "$now" > "$STATE/last_attempt"
+    echo "$now" > "$RUN/last_attempt"
 
     if run_hook "$HOOK_REPLICATE" "replicate"; then
         echo "$now" > "$STATE/last_replicate"
@@ -392,8 +393,8 @@ maybe_replicate() {
 # the watcher actually sees, and costs nothing to display.
 publish_health() {
     printf 'health=%s\nfails=%s\nchecked=%s\ntarget=%s\n' \
-           "$1" "$2" "$(date +%s)" "$(cat "$STATE/target_health" 2>/dev/null || echo off)" \
-           > "$STATE/health"
+           "$1" "$2" "$(date +%s)" "$(cat "$RUN/target_health" 2>/dev/null || echo off)" \
+           > "$RUN/health"
 }
 
 # Checked on its own slower clock, not on every pass: the standby breaking is a
@@ -403,13 +404,13 @@ publish_health() {
 check_target() {
     local now state prev
     now=$(date +%s)
-    [ -z "$TARGET_HEALTH_URL" ] && { echo off > "$STATE/target_health"; return 0; }
+    [ -z "$TARGET_HEALTH_URL" ] && { echo off > "$RUN/target_health"; return 0; }
     [ $((now - ${last_target_check:-0})) -lt "$TARGET_CHECK_INTERVAL" ] && return 0
     last_target_check="$now"
 
     target_app_ok && state=ok || state=fail
-    prev=$(cat "$STATE/target_health" 2>/dev/null)
-    echo "$state" > "$STATE/target_health"
+    prev=$(cat "$RUN/target_health" 2>/dev/null)
+    echo "$state" > "$RUN/target_health"
     [ "$state" = "$prev" ] && return 0
 
     if [ "$state" = "fail" ]; then
@@ -426,8 +427,8 @@ check_target() {
 watch_loop() {
     local fails=0 st booting=0 last_target_check=0
     log "Watcher started (every ${CHECK_INTERVAL}s, $FAIL_THRESHOLD failures to switch)"
-    echo $$ > "$STATE/watcher.pid"
-    trap 'rm -f "$STATE/watcher.pid"; exit 0' TERM INT
+    echo $$ > "$RUN/watcher.pid"
+    trap 'rm -f "$RUN/watcher.pid"; exit 0' TERM INT
 
     while true; do
         reload_config_if_changed
@@ -484,7 +485,7 @@ watch_loop() {
 
 watcher_running() {
     local pid
-    pid=$(cat "$STATE/watcher.pid" 2>/dev/null)
+    pid=$(cat "$RUN/watcher.pid" 2>/dev/null)
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
@@ -522,7 +523,7 @@ case "$MODE" in
         ;;
     status)
         health=""; fails=""; checked=""; target=""
-        [ -f "$STATE/health" ] && . "$STATE/health"
+        [ -f "$RUN/health" ] && . "$RUN/health"
         jq -n --arg enabled "$ENABLED" \
               --arg target "${target:-off}" \
               --arg watcher "$(watcher_running && echo running || echo stopped)" \

@@ -1,3 +1,16 @@
+###2026.11.30
+- The state that changes all the time no longer wears out the USB flash. The
+  watcher rewrote state/health on the boot flash after every check -- every 10
+  seconds by default, some 8,600 writes a day -- plus target_health,
+  last_attempt and its own PID. Those now live in /tmp/failover-guard, in RAM,
+  where losing them on a reboot costs nothing. Only what must survive a reboot
+  stays on the flash: the saved NPM host (npm_host.conf), when the switch
+  happened (switched) and the last replication (last_replicate).
+- Updating stops a watcher started by an older version (its PID was on the
+  flash, where the new supervisor no longer looks) so two never run at once,
+  and removes the moved files from the flash. Removing the plugin also clears
+  /tmp/failover-guard.
+
 ###2026.10.16
 - The Cloudflare token no longer shows up in the process list. Every call to the
   Cloudflare API passed it to curl as a command-line argument, and on Linux any

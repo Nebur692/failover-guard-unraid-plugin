@@ -3,7 +3,7 @@
 <!DOCTYPE PLUGIN [
 <!ENTITY name      "failover-guard">
 <!ENTITY author    "Nebur692">
-<!ENTITY version   "2026.10.16">
+<!ENTITY version   "2026.11.30">
 <!ENTITY launch    "Settings/FailoverGuard">
 <!ENTITY gitURL    "https://raw.githubusercontent.com/Nebur692/failover-guard-unraid-plugin/main">
 <!ENTITY pluginURL "&gitURL;/&name;.plg">
@@ -17,6 +17,19 @@
         min="6.12.0">
 
 <CHANGES>
+###2026.11.30
+- The state that changes all the time no longer wears out the USB flash. The
+  watcher rewrote state/health on the boot flash after every check -- every 10
+  seconds by default, some 8,600 writes a day -- plus target_health,
+  last_attempt and its own PID. Those now live in /tmp/failover-guard, in RAM,
+  where losing them on a reboot costs nothing. Only what must survive a reboot
+  stays on the flash: the saved NPM host (npm_host.conf), when the switch
+  happened (switched) and the last replication (last_replicate).
+- Updating stops a watcher started by an older version (its PID was on the
+  flash, where the new supervisor no longer looks) so two never run at once,
+  and removes the moved files from the flash. Removing the plugin also clears
+  /tmp/failover-guard.
+
 ###2026.10.16
 - The Cloudflare token no longer shows up in the process list. Every call to the
   Cloudflare API passed it to curl as a command-line argument, and on Linux any
@@ -177,10 +190,11 @@ set -o pipefail
 
 PLUGIN="failover-guard"
 CONFIG="/boot/config/plugins/$PLUGIN/config"
-STATE="/boot/config/plugins/$PLUGIN/state"
+STATE="/boot/config/plugins/$PLUGIN/state"   # only what must survive a reboot: npm_host.conf, switched, last_replicate
+RUN="/tmp/$PLUGIN"                          # what changes all the time lives in RAM: the USB flash must not take a write every 10 s
 LOG="/var/log/$PLUGIN.log"
 
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUN"
 
 # ---- Defaults, overridden by the config file ----------------------------
 
@@ -535,11 +549,11 @@ maybe_replicate() {
     # without this backoff "still due" would mean retrying on every single pass of
     # the watcher, which is every few seconds, hammering the origin for as long as
     # the site stays busy.
-    if [ -f "$STATE/last_attempt" ]; then
-        att=$(cat "$STATE/last_attempt")
+    if [ -f "$RUN/last_attempt" ]; then
+        att=$(cat "$RUN/last_attempt")
         [ $((now - att)) -lt "$RETRY_INTERVAL" ] && return 0
     fi
-    echo "$now" > "$STATE/last_attempt"
+    echo "$now" > "$RUN/last_attempt"
 
     if run_hook "$HOOK_REPLICATE" "replicate"; then
         echo "$now" > "$STATE/last_replicate"
@@ -552,8 +566,8 @@ maybe_replicate() {
 # the watcher actually sees, and costs nothing to display.
 publish_health() {
     printf 'health=%s\nfails=%s\nchecked=%s\ntarget=%s\n' \
-           "$1" "$2" "$(date +%s)" "$(cat "$STATE/target_health" 2>/dev/null || echo off)" \
-           > "$STATE/health"
+           "$1" "$2" "$(date +%s)" "$(cat "$RUN/target_health" 2>/dev/null || echo off)" \
+           > "$RUN/health"
 }
 
 # Checked on its own slower clock, not on every pass: the standby breaking is a
@@ -563,13 +577,13 @@ publish_health() {
 check_target() {
     local now state prev
     now=$(date +%s)
-    [ -z "$TARGET_HEALTH_URL" ] && { echo off > "$STATE/target_health"; return 0; }
+    [ -z "$TARGET_HEALTH_URL" ] && { echo off > "$RUN/target_health"; return 0; }
     [ $((now - ${last_target_check:-0})) -lt "$TARGET_CHECK_INTERVAL" ] && return 0
     last_target_check="$now"
 
     target_app_ok && state=ok || state=fail
-    prev=$(cat "$STATE/target_health" 2>/dev/null)
-    echo "$state" > "$STATE/target_health"
+    prev=$(cat "$RUN/target_health" 2>/dev/null)
+    echo "$state" > "$RUN/target_health"
     [ "$state" = "$prev" ] && return 0
 
     if [ "$state" = "fail" ]; then
@@ -586,8 +600,8 @@ check_target() {
 watch_loop() {
     local fails=0 st booting=0 last_target_check=0
     log "Watcher started (every ${CHECK_INTERVAL}s, $FAIL_THRESHOLD failures to switch)"
-    echo $$ > "$STATE/watcher.pid"
-    trap 'rm -f "$STATE/watcher.pid"; exit 0' TERM INT
+    echo $$ > "$RUN/watcher.pid"
+    trap 'rm -f "$RUN/watcher.pid"; exit 0' TERM INT
 
     while true; do
         reload_config_if_changed
@@ -644,7 +658,7 @@ watch_loop() {
 
 watcher_running() {
     local pid
-    pid=$(cat "$STATE/watcher.pid" 2>/dev/null)
+    pid=$(cat "$RUN/watcher.pid" 2>/dev/null)
     [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
 }
 
@@ -682,7 +696,7 @@ case "$MODE" in
         ;;
     status)
         health=""; fails=""; checked=""; target=""
-        [ -f "$STATE/health" ] && . "$STATE/health"
+        [ -f "$RUN/health" ] && . "$RUN/health"
         jq -n --arg enabled "$ENABLED" \
               --arg target "${target:-off}" \
               --arg watcher "$(watcher_running && echo running || echo stopped)" \
@@ -698,7 +712,7 @@ case "$MODE" in
 esac
 ]]>
  </INLINE>
- <SHA256>7a52bf7fc2591701c007ac283644fd4670514ee92da08c8fdff8775ea0a1cb84</SHA256>
+ <SHA256>6d9bc8f9933bd1529dc9dbd693b72a7fcb382aaf543b548bcba69e304175ad05</SHA256>
 </FILE>
 
 <FILE Name="/usr/local/emhttp/plugins/failover-guard/scripts/supervise" Mode="0755">
@@ -710,16 +724,17 @@ esac
 
 PLUGIN="failover-guard"
 BASE="/usr/local/emhttp/plugins/$PLUGIN"
-STATE="/boot/config/plugins/$PLUGIN/state"
+STATE="/boot/config/plugins/$PLUGIN/state"   # only what must survive a reboot: npm_host.conf, switched, last_replicate
+RUN="/tmp/$PLUGIN"                          # what changes all the time lives in RAM: the USB flash must not take a write every 10 s
 CONFIG="/boot/config/plugins/$PLUGIN/config"
 LOG="/var/log/$PLUGIN.log"
 
 ENABLED="no"
 [ -f "$CONFIG" ] && . "$CONFIG"
 
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUN"
 
-pid=$(cat "$STATE/watcher.pid" 2>/dev/null)
+pid=$(cat "$RUN/watcher.pid" 2>/dev/null)
 
 if [ "$ENABLED" != "yes" ]; then
     # Disabled on purpose: stop the watcher if it is still around.
@@ -727,7 +742,7 @@ if [ "$ENABLED" != "yes" ]; then
         kill "$pid" 2>/dev/null
         echo "$(date '+%Y-%m-%d %H:%M:%S') Watcher stopped (plugin disabled)" >> "$LOG"
     fi
-    rm -f "$STATE/watcher.pid"
+    rm -f "$RUN/watcher.pid"
     exit 0
 fi
 
@@ -742,7 +757,7 @@ setsid --fork bash "$BASE/scripts/failover-guard" watch >/dev/null 2>&1 < /dev/n
 echo "$(date '+%Y-%m-%d %H:%M:%S') Watcher started by supervisor" >> "$LOG"
 ]]>
  </INLINE>
- <SHA256>751dbea6c51e6a08669bf243f61a707cce81f725dd463df1301363e4d1c1b8e8</SHA256>
+ <SHA256>f502f8c223f5ba69f727677c8bf969a260907cca0af092859a7b40ccce68e393</SHA256>
 </FILE>
 
 <FILE Name="/usr/local/emhttp/plugins/failover-guard/FailoverGuard.page" Mode="0644">
@@ -1181,6 +1196,15 @@ rm -f /etc/cron.d/&name;
 
 [ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
 
+# Since 2026.11.30 the state that changes all the time (health every check,
+# target_health, last_attempt, watcher.pid) lives in /tmp/&name; (RAM), not on
+# the USB flash. A watcher started by an older version recorded its PID on the
+# flash, where the new supervisor no longer looks: stop it here, or a second
+# watcher would start next to it. Then drop the moved files from the flash.
+OLDPID=$(cat &cfgdir;/state/watcher.pid 2>/dev/null)
+[ -n "$OLDPID" ] &amp;&amp; kill "$OLDPID" 2>/dev/null
+rm -f &cfgdir;/state/watcher.pid &cfgdir;/state/health &cfgdir;/state/target_health &cfgdir;/state/last_attempt
+
 &plugdir;/scripts/supervise >/dev/null 2>&amp;1 || true
 
 echo ""
@@ -1195,8 +1219,9 @@ echo ""
 
 <FILE Run="/bin/bash" Method="remove">
 <INLINE>
-PID=$(cat &cfgdir;/state/watcher.pid 2>/dev/null)
+PID=$(cat /tmp/&name;/watcher.pid 2>/dev/null || cat &cfgdir;/state/watcher.pid 2>/dev/null)
 [ -n "$PID" ] &amp;&amp; kill "$PID" 2>/dev/null
+rm -rf /tmp/&name;
 rm -f &cfgdir;/&name;.cron
 rm -f /etc/cron.d/&name;            # por si viene de una version anterior
 [ -x /usr/local/sbin/update_cron ] &amp;&amp; /usr/local/sbin/update_cron
